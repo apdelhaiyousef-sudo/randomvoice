@@ -1,0 +1,12 @@
+name = "random-voice"
+main = "src/index.js"
+compatibility_date = "2025-06-01"
+
+# Free plan: 100,000 requests/day and SQLite-backed Durable Objects only.
+[[durable_objects.bindings]]
+name = "LOBBY"
+class_name = "Lobby"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["Lobby"]

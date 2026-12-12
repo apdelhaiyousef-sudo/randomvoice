@@ -1,0 +1,13 @@
+{
+  "name": "random-voice-server",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Signalling and random pairing for Random Voice",
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy"
+  },
+  "devDependencies": {
+    "wrangler": "^4.0.0"
+  }
+}

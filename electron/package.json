@@ -1,0 +1,13 @@
+{
+  "name": "random-voice",
+  "productName": "Random Voice",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Press Call, talk to a random person, see their country",
+  "main": "main.js",
+  "author": "Random Voice",
+  "devDependencies": {
+    "@electron/packager": "^20.3.1",
+    "electron": "^45.7.0"
+  }
+}
