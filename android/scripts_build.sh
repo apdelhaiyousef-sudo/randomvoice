@@ -28,7 +28,7 @@ cp ../client/vendor/mqtt.min.js "$ROOT/assets/www/vendor/mqtt.min.js"
   --manifest "$ROOT/AndroidManifest.xml" \
   -A "$ROOT/assets" \
   --min-sdk-version 24 --target-sdk-version 34 \
-  --version-code 9 --version-name 1.8 \
+  --version-code 10 --version-name 1.9 \
   --java "$OUT/gen" \
   --auto-add-overlay
 
