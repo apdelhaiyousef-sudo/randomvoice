@@ -58,6 +58,45 @@
   /* A short two-note chime the app plays itself the moment the call is live, on
      both sides at once, so neither person has to look at the screen to know the
      line is open. It is a real audio cue from the app, not a notification. */
+  var pingNow = -1;
+  var pingTimer = null;
+
+  /* Round-trip time of the audio path itself, read from the connection's own
+     statistics, not from a ping to some server. */
+  function readPing() {
+    if (!pc) { return Promise.resolve(-1); }
+    return pc.getStats().then(function (st) {
+      var pair = null;
+      st.forEach(function (r) {
+        if (r.type === "candidate-pair" && r.currentRoundTripTime != null &&
+            (r.state === "succeeded" || r.nominated || r.selected)) { pair = r; }
+      });
+      if (!pair) { return -1; }
+      return Math.round(pair.currentRoundTripTime * 1000);
+    }).catch(function () { return -1; });
+  }
+
+  function paintPing() {
+    var el = document.getElementById("ping");
+    if (el) {
+      el.textContent = pingNow >= 0 ? ("Ping: " + pingNow + " ms") : "";
+      el.style.display = pingNow >= 0 ? "" : "none";
+    }
+  }
+
+  function startPing() {
+    stopPing();
+    function tick() { readPing().then(function (ms) { pingNow = ms; paintPing(); }); }
+    tick();
+    pingTimer = setInterval(tick, 1500);
+  }
+
+  function stopPing() {
+    if (pingTimer) { clearInterval(pingTimer); pingTimer = null; }
+    pingNow = -1;
+    paintPing();
+  }
+
   var tonesPlayed = 0;
   function playConnectTone() {
     var ctx = ensureAudio();
@@ -218,6 +257,7 @@
     }
     if (audioEl) { audioEl.srcObject = null; }
     if (connectTimer) { clearTimeout(connectTimer); connectTimer = null; }
+    stopPing();
     peerCountry = "";
     peerGeo = "";
     countrySource = "";
@@ -240,7 +280,7 @@
     var first = state !== "connected";
     state = "connected";
     setUi();
-    if (first) { playConnectTone(); raiseAudioBitrate(pc); }
+    if (first) { playConnectTone(); raiseAudioBitrate(pc); startPing(); }
     if (peerCountry) {
       setStatus("Connected. The other person is in " + peerCountry +
         (countrySource === "connection" ? " (from the connection)." : " (from their network)."));
@@ -394,18 +434,16 @@
     ensureAudio(); /* the Call press is the gesture that unlocks the tone */
     if (!myGeo) { selfGeo().then(function (c) { myGeo = c || ""; }); }
     setStatus("Getting the microphone.");
-    /* Echo cancellation and noise suppression are both OFF, on the owner's
-       instruction, because between them they were taking the top off the voice
-       and making it sound muffled and underwater. Noise suppression was the
-       bigger offender; echo cancellation also colours the signal.
-       What that costs: with echo cancellation off, a phone on speaker feeds the
-       other person's voice back into the microphone, so both of you hear it
-       come back, and at high volume it can build into a howl. It is fine on
-       headphones or a handset held to the ear. Gain control stays on so a quiet
+    /* Noise suppression stays OFF: it was the main cause of the muffled,
+       underwater voice, because it removes whatever it decides is not speech
+       and takes the top of the voice with it.
+       Echo cancellation is back ON: with it off he heard his own voice come
+       back, which is the one thing it exists to prevent. 48 kHz is kept so the
+       clearer signal survives the trip. Gain control stays on so a quiet
        speaker is still audible. */
     navigator.mediaDevices.getUserMedia({
       audio: {
-        echoCancellation: false,
+        echoCancellation: true,
         noiseSuppression: false,
         autoGainControl: true,
         channelCount: 1,
@@ -451,7 +489,7 @@
   window.randCallApi = {
     snapshot: function () {
       return state + "|" + onlineNow + "|" + (peerCountry || "") + "|" +
-        (countryOutcome === "unknown" ? "unknown" : "") + "|" + (countrySource || "");
+        (countryOutcome === "unknown" ? "unknown" : "") + "|" + (countrySource || "") + "|" + pingNow;
     },
     call: startCall,
     hangup: function () { hangUp(); },
@@ -516,6 +554,7 @@
     },
     geo: function () { return { mine: myGeo, theirs: peerGeo, source: countrySource }; },
     online: function () { return onlineNow; },
+    ping: function () { return pingNow; },
     lookupCountry: lookupCountry,
     pair: function () {
       if (!pc) { return Promise.resolve(null); }
