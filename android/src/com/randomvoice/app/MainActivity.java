@@ -38,6 +38,7 @@ public class MainActivity extends Activity {
 
     private TextView onlineTitle;
     private TextView country;
+    private TextView pingLine;
 
     private Button callBtn;
     private Button muteBtn;
@@ -87,9 +88,22 @@ public class MainActivity extends Activity {
         country.setFocusable(true);
         root.addView(country, matchWrap());
 
+        pingLine = new TextView(this);
+        pingLine.setTextSize(20);
+        pingLine.setText("");
+        pingLine.setFocusable(true);
+        pingLine.setVisibility(View.GONE);
+        root.addView(pingLine, matchWrap());
+
         callBtn = makeButton("Call");
         callBtn.setOnClickListener(new View.OnClickListener() {
             public void onClick(View v) {
+                if ("connected".equals(callState)) {
+                    /* The same button ends the call it started. It is the only
+                       thing that has to work while a call is up. */
+                    js("window.randCallApi && window.randCallApi.hangup()");
+                    return;
+                }
                 if (!"idle".equals(callState)) { return; }
                 toast("Searching");
                 js("window.randCallApi && window.randCallApi.call()");
@@ -155,9 +169,9 @@ public class MainActivity extends Activity {
             callBtn.setContentDescription("Searching for someone");
             if (changed) { toast("Searching"); }
         } else if ("connected".equals(s)) {
-            callBtn.setEnabled(false);
-            callBtn.setText("In a call");
-            callBtn.setContentDescription("In a call");
+            callBtn.setEnabled(true);
+            callBtn.setText("End call");
+            callBtn.setContentDescription("End call");
             if (changed) { toast("Connected"); }
         } else {
             /* starting, connecting: work in progress, say what is happening */
@@ -196,6 +210,19 @@ public class MainActivity extends Activity {
                 else { onlineTitle.setText("Counting people online"); }
             }
         } catch (NumberFormatException ignored) { }
+        int ms = -1;
+        if (parts.length > 5) {
+            try { ms = Integer.parseInt(parts[5].trim()); } catch (NumberFormatException ignored) { }
+        }
+        boolean inCall = "connected".equals(parts[0]);
+        if (inCall && ms >= 0) {
+            pingLine.setText("Ping: " + ms + " ms");
+            pingLine.setContentDescription("Ping " + ms + " milliseconds");
+            pingLine.setVisibility(View.VISIBLE);
+        } else {
+            pingLine.setText("");
+            pingLine.setVisibility(View.GONE);
+        }
         String name = parts.length > 2 ? parts[2] : "";
         String source = parts.length > 4 ? parts[4] : "";
         if (name.length() > 0 && !name.equals(shownCountry)) {
