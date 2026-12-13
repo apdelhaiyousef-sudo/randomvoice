@@ -270,8 +270,15 @@ public class MainActivity extends Activity {
         addFriendBtn.setOnClickListener(new View.OnClickListener() {
             public void onClick(View v) {
                 if (!chatReadyNow) { toast("Wait until the call is connected"); return; }
-                js("window.randCallApi && window.randCallApi.friendRequest()");
-                toast("Friend request sent");
+                jsWithResult("window.randCallApi && window.randCallApi.friendRequest()", new Result() {
+                    public void got(String status) {
+                        if ("sent".equals(status)) { toast("Friend request sent"); }
+                        else if ("already".equals(status)) { toast("Already in your friends"); }
+                        else if ("pending".equals(status)) { toast("A request is already waiting"); }
+                        else if ("notready".equals(status)) { toast("Wait a moment, then try again"); }
+                        else { toast("The request could not be sent"); }
+                    }
+                });
             }
         });
         column.addView(addFriendBtn, buttonParams());
@@ -596,16 +603,23 @@ public class MainActivity extends Activity {
         org.json.JSONArray arr;
         try { arr = new org.json.JSONArray(inner); } catch (Exception e) { return; }
         int n = arr.length();
+        if (n < shownMessages) {
+            /* the engine started a fresh transcript: start the screen over */
+            chatList.removeAllViews();
+            shownMessages = 0;
+        }
         if (n == shownMessages) { return; }
-        chatList.removeAllViews();
         boolean newFromThem = false;
         String lastText = "";
-        for (int i = 0; i < n; i++) {
+        for (int i = shownMessages; i < n; i++) {
             org.json.JSONObject m = arr.optJSONObject(i);
             if (m == null) { continue; }
             String from = m.optString("from", "them");
             String text = m.optString("text", "");
-            String label = "sys".equals(from) ? text : ("you".equals(from) ? "You: " + text : "Them: " + text);
+            String who = m.optString("name", "");
+            String label = "sys".equals(from) ? text
+                    : ("you".equals(from) ? "You: " + text
+                    : ((who.length() > 0 ? who : "Them") + ": " + text));
             TextView line = new TextView(this);
             line.setText(label);
             line.setTextSize(20);
@@ -613,7 +627,7 @@ public class MainActivity extends Activity {
             line.setFocusable(true);
             line.setContentDescription(label);
             chatList.addView(line, matchWrap());
-            if (i >= shownMessages && "them".equals(from)) { newFromThem = true; lastText = text; }
+            if ("them".equals(from)) { newFromThem = true; lastText = text; }
         }
         shownMessages = n;
         chatScroll.post(new Runnable() {
@@ -665,6 +679,11 @@ public class MainActivity extends Activity {
         }
         if (friendsBtn != null) {
             friendsBtn.setVisibility("idle".equals(s) ? View.VISIBLE : View.GONE);
+        }
+        if ("idle".equals(s) && chatList != null) {
+            chatList.removeAllViews();
+            shownMessages = 0;
+            lastChatDump = "[]";
         }
         if (!"idle".equals(s)) {
             /* a call started while the friends screen was open: show the call */
@@ -912,14 +931,26 @@ public class MainActivity extends Activity {
                                             if (secret == null || secret.length() < 16) { return; }
                                             friends.put(from, secret);
                                             saveFriends();
+                                            js("window.randCallApi && window.randCallApi.resolveFriendRequest(" + quote(from) + ", true)");
                                             toast("Added " + from);
                                         }
                                     });
                             }
                         })
-                        .setNegativeButton("Decline", null)
+                        .setNegativeButton("Decline", new DialogInterface.OnClickListener() {
+                            public void onClick(DialogInterface d, int which) {
+                                js("window.randCallApi && window.randCallApi.resolveFriendRequest(" + quote(from) + ", false)");
+                            }
+                        })
                         .show();
                 }
+            });
+        }
+
+        @JavascriptInterface
+        public void friendDeclined(final String name) {
+            runOnUiThread(new Runnable() {
+                public void run() { if (name != null && name.length() > 0) { toast(name + " declined"); } }
             });
         }
 
