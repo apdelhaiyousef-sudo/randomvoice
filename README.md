@@ -70,5 +70,12 @@ research, the free-tier numbers and the deploy steps.
     android/scripts_build.sh        # android/build/RandomVoice.apk
 
 Both copy the client in first, so `client/` is the only place the app is
-written. The APK is signed with `android/randomvoice.keystore` (password
-`randomvoice`); keep that file or updates will not install over the old app.
+written.
+
+The APK is signed with a private key that is kept outside this repository
+(`~/randvoice-keys/randomvoice.jks`, with its password in a separate file the
+build reads). Neither is committed, and the password is not in the tree.
+
+Builds up to 1.6 were signed with a key that was published by mistake and is
+retired. Releases from 1.7 on use the new key, so Android will refuse them as
+an update over an older build: uninstall the old app first, then install.
