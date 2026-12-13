@@ -7,7 +7,11 @@ export PATH="$TOOLS/jdk/bin:$PATH"
 BT="$TOOLS/android-14"
 PLATFORM="$TOOLS/android-34-ext12/android.jar"
 OUT="$ROOT/build"
-KEYSTORE="$ROOT/randomvoice.keystore"
+# The signing key lives outside this repository, and so does its password. The
+# build reads both from the environment or from the default private locations;
+# nothing about the key is ever written into the tree.
+KEYSTORE="${RANDVOICE_KEYSTORE:-$HOME/randvoice-keys/randomvoice.jks}"
+PASSFILE="${RANDVOICE_KEYSTORE_PASS_FILE:-$HOME/randvoice-keys/keystore.pass}"
 
 rm -rf "$OUT"
 mkdir -p "$OUT/gen" "$OUT/classes" "$OUT/dex" "$ROOT/assets/www"
@@ -24,7 +28,7 @@ cp ../client/vendor/mqtt.min.js "$ROOT/assets/www/vendor/mqtt.min.js"
   --manifest "$ROOT/AndroidManifest.xml" \
   -A "$ROOT/assets" \
   --min-sdk-version 24 --target-sdk-version 34 \
-  --version-code 7 --version-name 1.6 \
+  --version-code 8 --version-name 1.7 \
   --java "$OUT/gen" \
   --auto-add-overlay
 
@@ -40,13 +44,16 @@ javac -source 11 -target 11 -nowarn \
 
 "$BT/zipalign" -f 4 "$OUT/base.apk" "$OUT/aligned.apk"
 
-if [ ! -f "$KEYSTORE" ]; then
-  keytool -genkeypair -keystore "$KEYSTORE" -alias randomvoice -keyalg RSA -keysize 2048 \
-    -validity 10000 -storepass randomvoice -keypass randomvoice \
-    -dname "CN=Random Voice, O=Random Voice, C=EG" >/dev/null 2>&1
+if [ ! -f "$KEYSTORE" ] || [ ! -f "$PASSFILE" ]; then
+  echo "no signing key at $KEYSTORE (password file $PASSFILE)" >&2
+  echo "create one outside the repository, for example:" >&2
+  echo "  keytool -genkeypair -keystore ~/randvoice-keys/randomvoice.jks -alias randomvoice \\" >&2
+  echo "    -keyalg RSA -keysize 3072 -validity 10000" >&2
+  exit 1
 fi
 
-"$BT/apksigner" sign --ks "$KEYSTORE" --ks-pass pass:randomvoice --key-pass pass:randomvoice \
+KS_PASS="$(cat "$PASSFILE")"
+"$BT/apksigner" sign --ks "$KEYSTORE" --ks-pass "pass:$KS_PASS" --key-pass "pass:$KS_PASS" \
   --out "$OUT/RandomVoice.apk" "$OUT/aligned.apk"
 "$BT/apksigner" verify --print-certs "$OUT/RandomVoice.apk" | head -4
 ls -la "$OUT/RandomVoice.apk"
