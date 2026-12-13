@@ -58,6 +58,15 @@
   /* A short two-note chime the app plays itself the moment the call is live, on
      both sides at once, so neither person has to look at the screen to know the
      line is open. It is a real audio cue from the app, not a notification. */
+  var myName = "";            /* generated once on the phone, shown only in Add friend */
+  var friends = [];           /* [{ name, secret }] stored on the phone */
+  var onlineFriends = {};     /* name -> last time their presence token was seen */
+  var fclient = null;         /* broker connection used only for friends */
+  var fsubscribed = {};       /* topic -> true */
+  var presenceId = "";        /* who we are on the presence topic, for this run */
+  var friendRoom = null;      /* { name } while a friend call is being set up */
+  var inviteTimer = null;
+  var activeSend = null;      /* where signalling goes for the current call */
   var chat = null;          /* data channel inside the call: text chat */
   var chatMsgs = [];        /* { from: "you" | "them" | "sys", text } */
   var pingNow = -1;
@@ -262,6 +271,9 @@
     stopPing();
     chat = null;
     chatMsgs = [];
+    activeSend = null;
+    friendRoom = null;
+    if (inviteTimer) { clearInterval(inviteTimer); inviteTimer = null; }
     peerCountry = "";
     peerGeo = "";
     countrySource = "";
@@ -271,6 +283,10 @@
 
   function hangUp(message) {
     var wasBusy = state !== "idle";
+    /* tell a friend's app the call is over before the room is forgotten */
+    if (friendRoom && friendRoom.name) {
+      try { publishFriend(friendRoom.name, { t: "bye" }); } catch (e) { /* ignore */ }
+    }
     teardown();
     state = "idle";
     setUi();
@@ -315,7 +331,7 @@
       }).then(function (answer) {
         return pc.setLocalDescription(answer);
       }).then(function () {
-        transport.send({ t: "answer", sdp: pc.localDescription, geo: myGeo });
+        sendSignal({ t: "answer", sdp: pc.localDescription, geo: myGeo });
       }).catch(function (e) {
         hangUp("Could not answer the call: " + (e && e.message ? e.message : "unknown error") + ".");
       });
@@ -342,7 +358,16 @@
     ch.onmessage = function (e) {
       var m;
       try { m = JSON.parse(e.data); } catch (err) { return; }
-      if (!m || m.t !== "msg") { return; }
+      if (!m) { return; }
+      if (m.t === "friend-req") {
+        if (nat() && nat().friendRequest) { nat().friendRequest(String(m.name || "")); }
+        return;
+      }
+      if (m.t === "friend-accept") {
+        if (nat() && nat().friendAccepted) { nat().friendAccepted(String(m.name || ""), String(m.secret || "")); }
+        return;
+      }
+      if (m.t !== "msg") { return; }
       var t = cleanText(m.text);
       if (!t) { return; }
       chatMsgs.push({ from: "them", text: t });
@@ -416,6 +441,238 @@
     });
   }
 
+  /* ---------------- friends ----------------
+   * No database and no account: the list lives on the phone. The app uses the
+   * same public broker the calls already use, and stores nothing there. Two
+   * phones recognise each other by a secret they exchange once, inside the
+   * call in which the request was accepted. */
+
+  function toBytes(str) {
+    var out = new Uint8Array(str.length);
+    for (var i = 0; i < str.length; i++) { out[i] = str.charCodeAt(i) & 0xff; }
+    return out;
+  }
+
+  function toHex(buf) {
+    var b = new Uint8Array(buf), out = "", i;
+    for (i = 0; i < b.length; i++) { out += ("0" + b[i].toString(16)).slice(-2); }
+    return out;
+  }
+
+  function randomHex(nBytes) {
+    var b = new Uint8Array(nBytes), i;
+    if (window.crypto && window.crypto.getRandomValues) { window.crypto.getRandomValues(b); }
+    else { for (i = 0; i < nBytes; i++) { b[i] = Math.floor(Math.random() * 256); } }
+    return toHex(b);
+  }
+
+  /* Weak but unguessable without the secret, for engines without Web Crypto.
+     The secret itself is 128 random bits. */
+  function fnv(str) {
+    var h1 = 0x811c9dc5, h2 = 0x01000193, i;
+    for (i = 0; i < str.length; i++) {
+      h1 = (h1 ^ str.charCodeAt(i)) * 16777619 >>> 0;
+      h2 = (h2 + str.charCodeAt(i) * (i + 7)) >>> 0;
+    }
+    return ("00000000" + h1.toString(16)).slice(-8) + ("00000000" + h2.toString(16)).slice(-8);
+  }
+
+  /* One short stable value per (secret, label). Only these reach the broker,
+     so nobody watching the traffic can pick up a secret. */
+  var macCache = {};
+  function mac(secret, label) {
+    var key = secret + "|" + label;
+    if (macCache[key]) { return macCache[key]; }
+    var p;
+    try {
+      if (window.crypto && window.crypto.subtle && window.crypto.subtle.importKey) {
+        p = window.crypto.subtle.importKey("raw", toBytes(secret), { name: "HMAC", hash: "SHA-256" }, false, ["sign"])
+          .then(function (k) { return window.crypto.subtle.sign("HMAC", k, toBytes(label)); })
+          .then(function (sig) { return toHex(sig).slice(0, 24); });
+      } else {
+        p = Promise.resolve(fnv(secret + "|" + label));
+      }
+    } catch (e) { p = Promise.resolve(fnv(secret + "|" + label)); }
+    macCache[key] = p;
+    return p;
+  }
+
+  function friendTopicBase() { return cfg.topicPrefix + "/f"; }
+  function presenceTopicFriends() { return cfg.topicPrefix + "/fp"; }
+
+  function findFriend(name) {
+    for (var i = 0; i < friends.length; i++) { if (friends[i].name === name) { return friends[i]; } }
+    return null;
+  }
+
+  function onlineNames() {
+    var now = Date.now(), out = [], i;
+    for (i = 0; i < friends.length; i++) {
+      var t = onlineFriends[friends[i].name];
+      if (t && now - t < 180000) { out.push(friends[i].name); }
+    }
+    return out;
+  }
+
+  function reportFriends() {
+    if (nat() && nat().friendsOnline) { nat().friendsOnline(JSON.stringify(onlineNames())); }
+  }
+
+  function ensureFriendClient() {
+    if (fclient || !window.mqtt || !friends.length) { return; }
+    var urls = [cfg.mqttUrl, cfg.mqttFallbackUrl].filter(Boolean);
+    function attempt(i) {
+      if (i >= urls.length) { return; }
+      var c;
+      try {
+        c = window.mqtt.connect(urls[i], {
+          clientId: "f" + randomHex(6), clean: true, reconnectPeriod: 0, connectTimeout: 8000, protocolVersion: 4
+        });
+      } catch (e) { attempt(i + 1); return; }
+      var settled = false;
+      c.on("error", function () {
+        if (settled) { return; }
+        settled = true;
+        try { c.end(true); } catch (e) { /* ignore */ }
+        attempt(i + 1);
+      });
+      c.on("connect", function () {
+        if (settled) { return; }
+        settled = true;
+        fclient = c;
+        c.on("message", onFriendMessage);
+        subscribeFriends();
+        publishPresence();
+        setInterval(publishPresence, 15000);
+      });
+    }
+    attempt(0);
+  }
+
+  function subscribeFriends() {
+    if (!fclient) { return; }
+    fclient.subscribe(presenceTopicFriends(), { qos: 0 });
+    friends.forEach(function (f) {
+      mac(f.secret, "room").then(function (t) {
+        var topic = friendTopicBase() + "/" + t;
+        if (!fsubscribed[topic]) { fsubscribed[topic] = true; fclient.subscribe(topic, { qos: 0 }); }
+      });
+    });
+  }
+
+  function publishPresence() {
+    if (!fclient || !friends.length) { return; }
+    var bucket = Math.floor(Date.now() / 60000);
+    Promise.all(friends.map(function (f) { return mac(f.secret, "p:" + bucket); })).then(function (tokens) {
+      if (!fclient) { return; }
+      fclient.publish(presenceTopicFriends(),
+        JSON.stringify({ t: "p", id: presenceId, tokens: tokens }), { qos: 0 });
+    });
+  }
+
+  function onFriendMessage(topic, payload) {
+    var m;
+    try { m = JSON.parse(payload.toString()); } catch (e) { return; }
+
+    if (topic === presenceTopicFriends()) {
+      if (!m || m.t !== "p" || m.id === presenceId || !m.tokens || !m.tokens.length) { return; }
+      var bucket = Math.floor(Date.now() / 60000);
+      friends.forEach(function (f) {
+        [bucket, bucket - 1].forEach(function (b) {
+          mac(f.secret, "p:" + b).then(function (tok) {
+            if (m.tokens.indexOf(tok) !== -1) {
+              onlineFriends[f.name] = Date.now();
+              reportFriends();
+            }
+          });
+        });
+      });
+      return;
+    }
+
+    /* a friend's own room: invite, accept, then ordinary call signalling */
+    if (!m.from || m.from === myName) { return; }
+    if (m.t === "invite") {
+      if (state !== "idle") { return; }
+      friendRoom = { name: m.from };
+      publishFriend(m.from, { t: "accept" });
+      state = "connecting";
+      setUi();
+      setCountry("working it out");
+      setStatus("Connecting to " + m.from + ".");
+      getMicrophone().then(function () {
+        beginPeer("callee", null, sendFriendSignal);
+      }).catch(function () {
+        hangUp("The microphone was refused, so the call could not start.");
+        publishFriend(m.from, { t: "bye" });
+      });
+      return;
+    }
+    if (m.t === "accept" && friendRoom && state === "connecting" && !pc) {
+      beginPeer("caller", null, sendFriendSignal);
+      return;
+    }
+    if (m.t === "offer" || m.t === "answer" || m.t === "ice") { onSignal(m); return; }
+    if (m.t === "bye") { onPeerLeft("the other person hung up"); }
+  }
+
+  function publishFriend(name, msg) {
+    var f = findFriend(name);
+    if (!fclient || !f) { return; }
+    msg.from = myName;
+    var payload = JSON.stringify(msg);
+    mac(f.secret, "room").then(function (t) {
+      if (fclient) { fclient.publish(friendTopicBase() + "/" + t, payload, { qos: 0 }); }
+    });
+  }
+
+  function sendFriendSignal(msg) { if (friendRoom) { publishFriend(friendRoom.name, msg); } }
+
+  function setFriendsList(list) {
+    friends = (list || []).filter(function (f) { return f && f.name && f.secret; });
+    macCache = {};
+    fsubscribed = {};
+    if (!friends.length) {
+      if (fclient) { try { fclient.end(true); } catch (e) { /* ignore */ } fclient = null; }
+      reportFriends();
+      return;
+    }
+    ensureFriendClient();
+    subscribeFriends();
+    reportFriends();
+  }
+
+  /* Pressing an online friend: no ringing. The other app is already open and
+     answers the invite as it arrives. */
+  function callFriend(name) {
+    if (state !== "idle") { return false; }
+    var f = findFriend(name);
+    if (!f) { return false; }
+    ensureFriendClient();
+    friendRoom = { name: name };
+    state = "connecting";
+    setUi();
+    setCountry("working it out");
+    setStatus("Connecting to " + name + ".");
+    getMicrophone().then(function () {
+      publishFriend(name, { t: "invite" });
+      if (inviteTimer) { clearInterval(inviteTimer); }
+      inviteTimer = setInterval(function () { publishFriend(name, { t: "invite" }); }, 2000);
+      setTimeout(function () {
+        if (inviteTimer) { clearInterval(inviteTimer); inviteTimer = null; }
+        if (state === "connecting" && !pc) { hangUp(name + " is not in the app right now."); }
+      }, 15000);
+    }).catch(function () {
+      hangUp("The microphone was refused, so the call could not start.");
+    });
+    return true;
+  }
+
+  function sendSignal(msg) {
+    if (activeSend) { try { activeSend(msg); return; } catch (e) { /* fall through */ } }
+    if (transport) { transport.send(msg); }
+  }
+
   function onMatched(info) {
     if (state !== "searching") { return; }
     state = "connecting";
@@ -423,12 +680,21 @@
     if (info && info.country) { setPeerCountry(info.country); }
     else { setCountry("working it out"); }
     setStatus("Matched. Connecting the call.");
+    activeSend = function (m) { if (transport) { transport.send(m); } };
+    beginPeer(info && info.role === "caller" ? "caller" : "callee", info ? info.country : null, null);
+  }
+
+  /* Builds the audio connection for whichever way the call started: a random
+     match or a friend. */
+  function beginPeer(role, country, sendFn) {
+    if (sendFn) { activeSend = sendFn; }
+    if (country) { setPeerCountry(country); }
 
     pc = new RTCPeerConnection({ iceServers: cfg.iceServers, iceTransportPolicy: cfg.iceTransportPolicy || "all" });
     localStream.getTracks().forEach(function (t) { pc.addTrack(t, localStream); });
     preferOpus(pc);
     raiseAudioBitrate(pc);
-    pc.onicecandidate = function (e) { if (e.candidate) { transport.send({ t: "ice", candidate: e.candidate }); } };
+    pc.onicecandidate = function (e) { if (e.candidate) { sendSignal({ t: "ice", candidate: e.candidate }); } };
     pc.ondatachannel = function (e) {
       if (e.channel && e.channel.label === "chat") { setupChat(e.channel); }
     };
@@ -444,20 +710,43 @@
       else if (s === "failed") { hangUp("The audio connection failed. This network needs a relay server."); }
     };
 
-    if (info && info.role === "caller") {
-      try { setupChat(pc.createDataChannel("chat", { ordered: true })); } catch (e) { /* chat off for this call */ }
-      pc.createOffer().then(function (offer) {
-        return pc.setLocalDescription(offer);
-      }).then(function () {
-        transport.send({ t: "offer", sdp: pc.localDescription, geo: myGeo });
-      }).catch(function (e) {
-        hangUp("Could not start the call: " + (e && e.message ? e.message : "unknown error") + ".");
-      });
-    }
+    if (role === "caller") { makeOffer(); }
 
     connectTimer = setTimeout(function () {
       if (state === "connecting") { hangUp("Could not connect the audio in time. This network needs a relay server."); }
     }, 20000);
+  }
+
+  function makeOffer() {
+    if (!pc) { return; }
+    try { setupChat(pc.createDataChannel("chat", { ordered: true })); } catch (e) { /* chat off for this call */ }
+    pc.createOffer().then(function (offer) {
+      return pc.setLocalDescription(offer);
+    }).then(function () {
+      sendSignal({ t: "offer", sdp: pc.localDescription, geo: myGeo });
+    }).catch(function (e) {
+      hangUp("Could not start the call: " + (e && e.message ? e.message : "unknown error") + ".");
+    });
+  }
+
+  function getMicrophone() {
+    if (localStream) { return Promise.resolve(localStream); }
+    /* Noise suppression stays OFF: it was the main cause of the muffled,
+       underwater voice, because it removes whatever it decides is not speech
+       and takes the top of the voice with it.
+       Echo cancellation is back ON: with it off he heard his own voice come
+       back, which is the one thing it exists to prevent. 48 kHz is kept so the
+       clearer signal survives the trip. Gain control stays on so a quiet
+       speaker is still audible. */
+    return navigator.mediaDevices.getUserMedia({
+      audio: {
+        echoCancellation: true,
+        noiseSuppression: false,
+        autoGainControl: true,
+        channelCount: 1,
+        sampleRate: 48000
+      }
+    }).then(function (stream) { localStream = stream; return stream; });
   }
 
   function startCall() {
@@ -484,16 +773,7 @@
        back, which is the one thing it exists to prevent. 48 kHz is kept so the
        clearer signal survives the trip. Gain control stays on so a quiet
        speaker is still audible. */
-    navigator.mediaDevices.getUserMedia({
-      audio: {
-        echoCancellation: true,
-        noiseSuppression: false,
-        autoGainControl: true,
-        channelCount: 1,
-        sampleRate: 48000
-      }
-    }).then(function (stream) {
-      localStream = stream;
+    getMicrophone().then(function (stream) {
       transport = window.RandCallTransports.create(cfg);
       transport.on("waiting", function () { setStatus("Looking for someone to talk to."); });
       transport.on("matched", onMatched);
@@ -529,6 +809,8 @@
 
   /* The Android shell polls this instead of trusting the JavaScript bridge,
      so the screen cannot get stuck on an old state. Plain string, no JSON. */
+  presenceId = randomHex(6);
+
   window.randCallApi = {
     snapshot: function () {
       return state + "|" + onlineNow + "|" + (peerCountry || "") + "|" +
@@ -542,6 +824,29 @@
     sendChat: function (text) { return sendChat(text); },
     chatDump: function () { return JSON.stringify(chatMsgs); },
     chatReady: function () { return chatReady(); },
+    setIdentity: function (name) { myName = String(name || ""); },
+    setFriends: function (json) {
+      var list = [];
+      try { list = JSON.parse(json || "[]"); } catch (e) { list = []; }
+      setFriendsList(list);
+    },
+    friendRequest: function () {
+      if (!chatReady() || !myName) { return false; }
+      try { chat.send(JSON.stringify({ t: "friend-req", name: myName })); return true; } catch (e) { return false; }
+    },
+    acceptFriend: function () {
+      if (!chatReady() || !myName) { return ""; }
+      var secret = randomHex(16);
+      try { chat.send(JSON.stringify({ t: "friend-accept", name: myName, secret: secret })); return secret; }
+      catch (e) { return ""; }
+    },
+    friendsDump: function () {
+      var on = onlineNames();
+      return JSON.stringify(friends.map(function (f) {
+        return { name: f.name, online: on.indexOf(f.name) !== -1 };
+      }));
+    },
+    callFriend: function (name) { return callFriend(String(name || "")); },
     permissionGranted: function () { setStatus("Microphone allowed. Press Call."); }
   };
 
