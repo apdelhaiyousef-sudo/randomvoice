@@ -7,7 +7,8 @@
   var statusEl = document.getElementById("status");
   var countryEl = document.getElementById("country");
   var callBtn = document.getElementById("call");
-  var hangBtn = document.getElementById("hang");
+  var muteBtn = document.getElementById("mute");
+  var muted = false;
   var audioEl = document.getElementById("remoteAudio");
 
   var pc = null;
@@ -17,13 +18,106 @@
   var peerCountry = "";
   var connectTimer = null;
   var countryAsked = false;
-  var countryOutcome = "pending"; /* pending | unknown | a country name */
+  var countryOutcome = "pending";
+  var onlineNow = -1; /* -1 until the first count arrives */
+  var presence = null;
+  var audioCtx = null;
+  var myGeo = "";          /* our own country as a public geo service sees us */
+  var peerGeo = "";        /* the country the other phone's network reports for itself */
+  var countrySource = "";  /* "connection" | "their network" | "" */
 
-  function setStatus(text) { statusEl.textContent = text; }
+  function nat() { return window.RandCallNative || null; }
+
+  function onOnline(n) {
+    onlineNow = n;
+    var el = document.getElementById("online");
+    if (el) { el.textContent = n + " online"; }
+    if (nat()) { nat().online(n); }
+  }
+
+  /* The count has its own connection and starts as soon as the app opens, so
+     the title line is right before Call is pressed and during a call. */
+  function startPresence() {
+    if (presence || !window.RandCallTransports.createPresence) { return; }
+    presence = window.RandCallTransports.createPresence(cfg);
+    if (!presence) { return; }
+    presence.on("online", onOnline);
+    presence.start();
+  }
+
+  function ensureAudio() {
+    try {
+      var C = window.AudioContext || window.webkitAudioContext;
+      if (!C) { return null; }
+      if (!audioCtx) { audioCtx = new C(); }
+      if (audioCtx.state === "suspended") { audioCtx.resume(); }
+      return audioCtx;
+    } catch (e) { return null; }
+  }
+
+  /* A short two-note chime the app plays itself the moment the call is live, on
+     both sides at once, so neither person has to look at the screen to know the
+     line is open. It is a real audio cue from the app, not a notification. */
+  var tonesPlayed = 0;
+  function playConnectTone() {
+    var ctx = ensureAudio();
+    if (!ctx) { return; }
+    tonesPlayed++;
+    var t0 = ctx.currentTime + 0.02;
+    [[880, 0], [1320, 0.085]].forEach(function (n) {
+      try {
+        var o = ctx.createOscillator(), g = ctx.createGain();
+        o.type = "sine";
+        o.frequency.value = n[0];
+        g.gain.setValueAtTime(0.0001, t0 + n[1]);
+        g.gain.exponentialRampToValueAtTime(0.14, t0 + n[1] + 0.012);
+        g.gain.exponentialRampToValueAtTime(0.0001, t0 + n[1] + 0.08);
+        o.connect(g);
+        g.connect(ctx.destination);
+        o.start(t0 + n[1]);
+        o.stop(t0 + n[1] + 0.095);
+      } catch (e) { /* ignore */ }
+    });
+  }
+
+  /* Our own country as a public geo service sees our address. Only used as a
+     fallback: it is what the other phone's network reports about itself. */
+  function selfGeo() {
+    var urls = [
+      { url: "https://ipapi.co/json/", field: "country_code" },
+      { url: "https://ipwho.is/", field: "country_code" },
+      { url: "https://freeipapi.com/api/json/", field: "countryCode" }
+    ];
+    var i = 0;
+    function next() {
+      if (i >= urls.length) { return Promise.resolve(""); }
+      var src = urls[i++];
+      return fetch(src.url, { cache: "no-store" }).then(function (r) { return r.json(); }).then(function (j) {
+        var code = j && j[src.field];
+        if (code && typeof code === "string" && code.length === 2) { return code; }
+        return next();
+      }).catch(function () { return next(); });
+    }
+    return next();
+  }
+
+  function setStatus(text) {
+    statusEl.textContent = text;
+    if (nat()) { nat().status(text); }
+  }
+
+  function nativeState() {
+    if (nat()) { nat().state(state); }
+  }
   function setCountry(text) { countryEl.textContent = "Country: " + text; }
   function setUi() {
     callBtn.disabled = state !== "idle";
-    hangBtn.disabled = state === "idle";
+    callBtn.textContent = state === "idle" ? "Call" : (state === "connected" ? "In a call" : "Searching");
+    if (muteBtn) {
+      muteBtn.textContent = muted ? "Unmute" : "Mute";
+      muteBtn.setAttribute("aria-pressed", muted ? "true" : "false");
+    }
+    nativeState();
   }
 
   function countryName(code) {
@@ -36,15 +130,18 @@
     return String(code).toUpperCase();
   }
 
-  function setPeerCountry(code) {
+  function setPeerCountry(code, source) {
     if (!code) { return; }
     var name = countryName(code);
     if (!name || name === peerCountry) { return; }
     peerCountry = name;
     countryOutcome = name;
+    countrySource = source || "";
     setCountry(name);
+    if (nat()) { nat().peerCountry(name); }
     if (state === "connected") {
-      setStatus("Connected. The other person is in " + name + ".");
+      setStatus("Connected. The other person is in " + name +
+        (countrySource === "connection" ? " (from the connection)." : " (from their network)."));
     }
   }
 
@@ -100,11 +197,14 @@
     var fromSdp = peerAddressFromSdp(remoteSdp);
     var p = fromSdp ? Promise.resolve(fromSdp) : peerAddressFromStats();
     p.then(function (ip) { return lookupCountry(ip); }).then(function (code) {
-      if (code) { setPeerCountry(code); return; }
+      if (code) { setPeerCountry(code, "connection"); return; }
+      /* The address the connection used is not visible (or is a private one),
+         so fall back to the country their own network reports. */
+      if (peerGeo) { setPeerCountry(peerGeo, "their network"); return; }
       countryOutcome = "unknown";
       if (state === "connected") {
         setCountry("unknown");
-        setStatus("Connected. The other person's country could not be worked out from the connection.");
+        setStatus("Connected. The other person's country could not be worked out.");
       }
     });
   }
@@ -119,6 +219,8 @@
     if (audioEl) { audioEl.srcObject = null; }
     if (connectTimer) { clearTimeout(connectTimer); connectTimer = null; }
     peerCountry = "";
+    peerGeo = "";
+    countrySource = "";
     countryAsked = false;
     countryOutcome = "pending";
   }
@@ -135,16 +237,23 @@
 
   function onConnected() {
     if (connectTimer) { clearTimeout(connectTimer); connectTimer = null; }
+    var first = state !== "connected";
     state = "connected";
     setUi();
+    if (first) { playConnectTone(); }
     if (peerCountry) {
-      setStatus("Connected. The other person is in " + peerCountry + ".");
-    } else if (countryOutcome === "unknown") {
-      setCountry("unknown");
-      setStatus("Connected. The other person's country could not be worked out from the connection.");
+      setStatus("Connected. The other person is in " + peerCountry +
+        (countrySource === "connection" ? " (from the connection)." : " (from their network)."));
     } else {
       setStatus("Connected. Working out the other person's country.");
       resolveCountry(null);
+      /* If the connection does not give up an address, take the country their
+         own network reports rather than leaving the line blank. */
+      setTimeout(function () {
+        if (state !== "connected" || peerCountry) { return; }
+        if (peerGeo) { setPeerCountry(peerGeo, "their network"); }
+        else { countryOutcome = "unknown"; setCountry("unknown"); }
+      }, 4000);
     }
   }
 
@@ -154,6 +263,7 @@
 
   function onSignal(m) {
     if (!pc) { return; }
+    if (m.geo && !peerGeo) { peerGeo = String(m.geo); }
     if (m.t === "offer") {
       pc.setRemoteDescription(new RTCSessionDescription(m.sdp)).then(function () {
         resolveCountry(m.sdp);
@@ -161,7 +271,7 @@
       }).then(function (answer) {
         return pc.setLocalDescription(answer);
       }).then(function () {
-        transport.send({ t: "answer", sdp: pc.localDescription });
+        transport.send({ t: "answer", sdp: pc.localDescription, geo: myGeo });
       }).catch(function (e) {
         hangUp("Could not answer the call: " + (e && e.message ? e.message : "unknown error") + ".");
       });
@@ -201,7 +311,7 @@
       pc.createOffer().then(function (offer) {
         return pc.setLocalDescription(offer);
       }).then(function () {
-        transport.send({ t: "offer", sdp: pc.localDescription });
+        transport.send({ t: "offer", sdp: pc.localDescription, geo: myGeo });
       }).catch(function (e) {
         hangUp("Could not start the call: " + (e && e.message ? e.message : "unknown error") + ".");
       });
@@ -226,6 +336,8 @@
       return;
     }
 
+    ensureAudio(); /* the Call press is the gesture that unlocks the tone */
+    if (!myGeo) { selfGeo().then(function (c) { myGeo = c || ""; }); }
     setStatus("Getting the microphone.");
     navigator.mediaDevices.getUserMedia({
       audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true }
@@ -253,15 +365,52 @@
     });
   }
 
+  function setMuted(m) {
+    if (!localStream) { return; }
+    localStream.getAudioTracks().forEach(function (t) { t.enabled = !m; });
+  }
+
+  function skip() {
+    if (state === "idle") { return; }
+    hangUp();
+    startCall();
+  }
+
+  /* The Android shell polls this instead of trusting the JavaScript bridge,
+     so the screen cannot get stuck on an old state. Plain string, no JSON. */
+  window.randCallApi = {
+    snapshot: function () {
+      return state + "|" + onlineNow + "|" + (peerCountry || "") + "|" +
+        (countryOutcome === "unknown" ? "unknown" : "") + "|" + (countrySource || "");
+    },
+    call: startCall,
+    hangup: function () { hangUp(); },
+    skip: skip,
+    setMuted: setMuted,
+    permissionGranted: function () { setStatus("Microphone allowed. Press Call."); }
+  };
+
   callBtn.addEventListener("click", startCall);
-  hangBtn.addEventListener("click", function () { hangUp(); });
+  if (muteBtn) {
+    muteBtn.addEventListener("click", function () {
+      muted = !muted;
+      setMuted(muted);
+      setUi();
+      setStatus(muted ? "Microphone muted." : "Microphone on.");
+    });
+  }
   document.addEventListener("keydown", function (e) {
     if (e.key === "Escape" && state !== "idle") { e.preventDefault(); hangUp(); }
   });
-  window.addEventListener("pagehide", function () { if (state !== "idle") { teardown(); } });
+  window.addEventListener("pagehide", function () {
+    if (state !== "idle") { teardown(); }
+    if (presence) { try { presence.stop(); } catch (e) { /* ignore */ } presence = null; }
+  });
 
   setUi();
   setCountry("not connected");
+  startPresence();
+  selfGeo().then(function (c) { myGeo = c || ""; });
 
   /* Debug hook used by the build's own end-to-end test. Harmless in normal use. */
   window.__randcall = {
@@ -270,6 +419,9 @@
     status: function () { return statusEl.textContent; },
     countryLine: function () { return countryEl.textContent; },
     peerIpFromSdp: peerAddressFromSdp,
+    tone: function () { return { played: tonesPlayed, context: audioCtx ? audioCtx.state : "none" }; },
+    geo: function () { return { mine: myGeo, theirs: peerGeo, source: countrySource }; },
+    online: function () { return onlineNow; },
     lookupCountry: lookupCountry,
     pair: function () {
       if (!pc) { return Promise.resolve(null); }
