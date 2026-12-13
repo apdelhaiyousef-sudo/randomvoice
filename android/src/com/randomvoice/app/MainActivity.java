@@ -10,7 +10,9 @@ import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.provider.Settings;
+import android.text.InputType;
 import android.view.View;
+import android.view.inputmethod.EditorInfo;
 import android.view.ViewGroup;
 import android.view.WindowManager;
 import android.webkit.JavascriptInterface;
@@ -20,14 +22,19 @@ import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
 import android.widget.Button;
+import android.widget.EditText;
+import android.widget.FrameLayout;
 import android.widget.LinearLayout;
+import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
 
 /**
  * The whole screen is: one title line with how many people are online, one line
  * with the country of the person you are talking to, and two buttons, Call and
- * Mute. Messages are short toasts. Leaving the app ends the search or the call.
+ * Mute. During a call the Call button becomes End call and a Chat button
+ * appears; the chat is its own screen that returns to the call. Messages are
+ * short toasts. Leaving the app ends the search or the call.
  *
  * The WebView is invisible plumbing that holds the call engine.
  */
@@ -42,6 +49,17 @@ public class MainActivity extends Activity {
 
     private Button callBtn;
     private Button muteBtn;
+    private Button chatBtn;
+
+    private FrameLayout root;
+    private LinearLayout callView;
+    private LinearLayout chatView;
+    private LinearLayout chatList;
+    private EditText chatInput;
+    private ScrollView chatScroll;
+    private boolean inChatView = false;
+    private boolean chatReadyNow = false;
+    private int shownMessages = 0;
 
     private boolean muted = false;
     private int online = -1;
@@ -52,6 +70,7 @@ public class MainActivity extends Activity {
     private final Runnable poll = new Runnable() {
         public void run() {
             pollOnce();
+            if ("connected".equals(callState)) { pollChat(); }
             ui.postDelayed(this, 500);
         }
     };
@@ -71,29 +90,35 @@ public class MainActivity extends Activity {
     /* ---------- screen ---------- */
 
     private void buildScreen() {
-        LinearLayout root = new LinearLayout(this);
-        root.setOrientation(LinearLayout.VERTICAL);
-        root.setPadding(48, 72, 48, 48);
+        /* Both screens live inside one frame that stays put. Swapping the
+           activity's content view would detach the invisible WebView and stop
+           the call, so the chat screen is shown and hidden instead. */
+        root = new FrameLayout(this);
+
+        LinearLayout column = new LinearLayout(this);
+        column.setOrientation(LinearLayout.VERTICAL);
+        column.setPadding(48, 72, 48, 48);
+        callView = column;
 
         onlineTitle = new TextView(this);
         onlineTitle.setTextSize(24);
         onlineTitle.setText("Counting people online");
         onlineTitle.setFocusable(true);
-        root.addView(onlineTitle, matchWrap());
+        column.addView(onlineTitle, matchWrap());
 
         country = new TextView(this);
         country.setTextSize(22);
         country.setText("No one yet");
         country.setPadding(0, 28, 0, 48);
         country.setFocusable(true);
-        root.addView(country, matchWrap());
+        column.addView(country, matchWrap());
 
         pingLine = new TextView(this);
         pingLine.setTextSize(20);
         pingLine.setText("");
         pingLine.setFocusable(true);
         pingLine.setVisibility(View.GONE);
-        root.addView(pingLine, matchWrap());
+        column.addView(pingLine, matchWrap());
 
         callBtn = makeButton("Call");
         callBtn.setOnClickListener(new View.OnClickListener() {
@@ -109,7 +134,7 @@ public class MainActivity extends Activity {
                 js("window.randCallApi && window.randCallApi.call()");
             }
         });
-        root.addView(callBtn, buttonParams());
+        column.addView(callBtn, buttonParams());
 
         muteBtn = makeButton("Mute");
         muteBtn.setOnClickListener(new View.OnClickListener() {
@@ -121,9 +146,174 @@ public class MainActivity extends Activity {
                 toast(muted ? "Muted" : "Sound on");
             }
         });
-        root.addView(muteBtn, buttonParams());
+        column.addView(muteBtn, buttonParams());
 
+        chatBtn = makeButton("Chat");
+        chatBtn.setVisibility(View.GONE);
+        chatBtn.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) { showChat(true); }
+        });
+        column.addView(chatBtn, buttonParams());
+
+        root.addView(column, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        buildChatView();
         setContentView(root);
+    }
+
+    /* ---------- chat screen ---------- */
+
+    private void buildChatView() {
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setPadding(48, 72, 48, 48);
+        root.setBackgroundColor(0xFFFFFFFF);
+        root.setVisibility(View.GONE);
+
+        TextView title = new TextView(this);
+        title.setTextSize(24);
+        title.setText("Chat");
+        title.setFocusable(true);
+        root.addView(title, matchWrap());
+
+        chatScroll = new ScrollView(this);
+        chatList = new LinearLayout(this);
+        chatList.setOrientation(LinearLayout.VERTICAL);
+        chatScroll.addView(chatList, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        LinearLayout.LayoutParams scrollParams = matchWrap();
+        scrollParams.weight = 1;
+        scrollParams.topMargin = 24;
+        root.addView(chatScroll, scrollParams);
+
+        chatInput = new EditText(this);
+        chatInput.setHint("Type a message");
+        chatInput.setContentDescription("Message");
+        chatInput.setTextSize(20);
+        chatInput.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_CAP_SENTENCES);
+        chatInput.setImeOptions(EditorInfo.IME_ACTION_SEND);
+        chatInput.setSingleLine(true);
+        chatInput.setOnEditorActionListener(new TextView.OnEditorActionListener() {
+            public boolean onEditorAction(TextView v, int action, android.view.KeyEvent event) {
+                if (action == EditorInfo.IME_ACTION_SEND) { sendChatFromInput(); return true; }
+                return false;
+            }
+        });
+        LinearLayout.LayoutParams inputParams = matchWrap();
+        inputParams.topMargin = 24;
+        root.addView(chatInput, inputParams);
+
+        Button send = makeButton("Send");
+        send.setContentDescription("Send message");
+        send.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) { sendChatFromInput(); }
+        });
+        root.addView(send, buttonParams());
+
+        Button back = makeButton("Back to call");
+        back.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) { showChat(false); }
+        });
+        root.addView(back, buttonParams());
+
+        chatView = root;
+        this.root.addView(chatView, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+    }
+
+    private void showChat(boolean open) {
+        if (open && !"connected".equals(callState)) { return; }
+        inChatView = open;
+        chatView.setVisibility(open ? View.VISIBLE : View.GONE);
+        callView.setVisibility(open ? View.GONE : View.VISIBLE);
+        if (open) {
+            renderMessages();
+            chatInput.requestFocus();
+        } else {
+            callBtn.requestFocus();
+        }
+    }
+
+    private void sendChatFromInput() {
+        if (chatInput == null) { return; }
+        String text = chatInput.getText().toString().trim();
+        if (text.length() == 0) { return; }
+        if (!chatReadyNow) {
+            toast("Chat is still opening");
+            return;
+        }
+        js("window.randCallApi && window.randCallApi.sendChat(" + quote(text) + ")");
+        chatInput.setText("");
+        chatInput.requestFocus();
+    }
+
+    private static String quote(String s) {
+        StringBuilder b = new StringBuilder();
+        b.append('"');
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (c == '"' || c == '\\') { b.append('\\').append(c); }
+            else if (c < 0x20) { b.append(' '); }
+            else { b.append(c); }
+        }
+        b.append('"');
+        return b.toString();
+    }
+
+    private void pollChat() {
+        if (web == null) { return; }
+        web.evaluateJavascript("window.randCallApi && window.randCallApi.chatDump ? window.randCallApi.chatDump() : '[]'",
+            new android.webkit.ValueCallback<String>() {
+                public void onReceiveValue(String value) { applyMessages(value); }
+            });
+    }
+
+    private void renderMessages() { applyMessages(lastChatDump); }
+
+    private String lastChatDump = "[]";
+
+    /* The page owns the message list; the screen redraws from it, so a message
+     * cannot be lost between the engine and the screen. */
+    private void applyMessages(String raw) {
+        if (raw == null) { return; }
+        lastChatDump = raw;
+        String inner;
+        try {
+            /* evaluateJavascript hands back a JSON string literal, so unwrap it
+               first; the inner text is the array of messages. */
+            inner = new org.json.JSONArray("[" + raw.trim() + "]").getString(0);
+        } catch (Exception e) { return; }
+        org.json.JSONArray arr;
+        try { arr = new org.json.JSONArray(inner); } catch (Exception e) { return; }
+        int n = arr.length();
+        if (n == shownMessages) { return; }
+        chatList.removeAllViews();
+        boolean newFromThem = false;
+        String lastText = "";
+        for (int i = 0; i < n; i++) {
+            org.json.JSONObject m = arr.optJSONObject(i);
+            if (m == null) { continue; }
+            String from = m.optString("from", "them");
+            String text = m.optString("text", "");
+            String label = "sys".equals(from) ? text : ("you".equals(from) ? "You: " + text : "Them: " + text);
+            TextView line = new TextView(this);
+            line.setText(label);
+            line.setTextSize(20);
+            line.setPadding(0, 12, 0, 12);
+            line.setFocusable(true);
+            line.setContentDescription(label);
+            chatList.addView(line, matchWrap());
+            if (i >= shownMessages && "them".equals(from)) { newFromThem = true; lastText = text; }
+        }
+        shownMessages = n;
+        chatScroll.post(new Runnable() {
+            public void run() { chatScroll.fullScroll(View.FOCUS_DOWN); }
+        });
+        if (newFromThem) {
+            if (inChatView) { chatList.announceForAccessibility("New message. " + lastText); }
+            else { toast("New chat message"); }
+        }
     }
 
     private Button makeButton(String label) {
@@ -158,6 +348,15 @@ public class MainActivity extends Activity {
     private void setState(String s) {
         boolean changed = !s.equals(callState);
         callState = s;
+        if (chatBtn != null) {
+            chatBtn.setVisibility("connected".equals(s) ? View.VISIBLE : View.GONE);
+        }
+        if (!"connected".equals(s) && inChatView) {
+            /* The call ended while the chat was open: go back to the call
+               screen, which is now the idle screen. */
+            showChat(false);
+            toast("Call ended");
+        }
         if ("idle".equals(s)) {
             callBtn.setEnabled(true);
             callBtn.setText("Call");
@@ -215,6 +414,7 @@ public class MainActivity extends Activity {
             try { ms = Integer.parseInt(parts[5].trim()); } catch (NumberFormatException ignored) { }
         }
         boolean inCall = "connected".equals(parts[0]);
+        chatReadyNow = parts.length > 6 && "1".equals(parts[6].trim());
         if (inCall && ms >= 0) {
             pingLine.setText("Ping: " + ms + " ms");
             pingLine.setContentDescription("Ping " + ms + " milliseconds");
@@ -237,6 +437,12 @@ public class MainActivity extends Activity {
             country.setText("No one yet");
             country.setContentDescription("No one yet");
         }
+    }
+
+    @Override
+    public void onBackPressed() {
+        if (inChatView) { showChat(false); return; }
+        super.onBackPressed();
     }
 
     private void askForMicrophone() {
@@ -272,11 +478,7 @@ public class MainActivity extends Activity {
         web.setFocusable(false);
         web.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
         web.setVisibility(View.INVISIBLE);
-        View contentRoot = findViewById(android.R.id.content);
-        if (contentRoot instanceof ViewGroup && ((ViewGroup) contentRoot).getChildCount() > 0) {
-            ((ViewGroup) ((ViewGroup) contentRoot).getChildAt(0)).addView(web,
-                    new LinearLayout.LayoutParams(1, 1));
-        }
+        if (root != null) { root.addView(web, new FrameLayout.LayoutParams(1, 1)); }
 
         WebSettings s = web.getSettings();
         s.setJavaScriptEnabled(true);
