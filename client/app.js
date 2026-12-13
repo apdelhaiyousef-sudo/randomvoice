@@ -58,6 +58,8 @@
   /* A short two-note chime the app plays itself the moment the call is live, on
      both sides at once, so neither person has to look at the screen to know the
      line is open. It is a real audio cue from the app, not a notification. */
+  var chat = null;          /* data channel inside the call: text chat */
+  var chatMsgs = [];        /* { from: "you" | "them" | "sys", text } */
   var pingNow = -1;
   var pingTimer = null;
 
@@ -258,6 +260,8 @@
     if (audioEl) { audioEl.srcObject = null; }
     if (connectTimer) { clearTimeout(connectTimer); connectTimer = null; }
     stopPing();
+    chat = null;
+    chatMsgs = [];
     peerCountry = "";
     peerGeo = "";
     countrySource = "";
@@ -322,6 +326,41 @@
     } else if (m.t === "ice") {
       pc.addIceCandidate(m.candidate).catch(function () { /* ignore stragglers */ });
     }
+  }
+
+  /* Text chat rides inside the call as a data channel, so it is peer to peer
+     and encrypted like the audio and needs no service of its own. */
+  function cleanText(s) {
+    return String(s == null ? "" : s).replace(/[\u0000-\u001f\u007f]/g, " ").slice(0, 500).trim();
+  }
+
+  function setupChat(ch) {
+    chat = ch;
+    ch.onopen = function () {
+      chatMsgs.push({ from: "sys", text: "Chat is open." });
+    };
+    ch.onmessage = function (e) {
+      var m;
+      try { m = JSON.parse(e.data); } catch (err) { return; }
+      if (!m || m.t !== "msg") { return; }
+      var t = cleanText(m.text);
+      if (!t) { return; }
+      chatMsgs.push({ from: "them", text: t });
+      if (chatMsgs.length > 200) { chatMsgs.splice(0, chatMsgs.length - 200); }
+      if (nat() && nat().chatMessage) { nat().chatMessage(t, false); }
+    };
+    ch.onclose = function () { chat = null; };
+  }
+
+  function chatReady() { return !!(chat && chat.readyState === "open"); }
+
+  function sendChat(text) {
+    var t = cleanText(text);
+    if (!t || !chatReady()) { return false; }
+    try { chat.send(JSON.stringify({ t: "msg", text: t })); } catch (e) { return false; }
+    chatMsgs.push({ from: "you", text: t });
+    if (chatMsgs.length > 200) { chatMsgs.splice(0, chatMsgs.length - 200); }
+    return true;
   }
 
   /* Opus first, and only Opus: it is the codec built for speech and the one
@@ -390,6 +429,9 @@
     preferOpus(pc);
     raiseAudioBitrate(pc);
     pc.onicecandidate = function (e) { if (e.candidate) { transport.send({ t: "ice", candidate: e.candidate }); } };
+    pc.ondatachannel = function (e) {
+      if (e.channel && e.channel.label === "chat") { setupChat(e.channel); }
+    };
     pc.ontrack = function (e) {
       var stream = (e.streams && e.streams[0]) ? e.streams[0] : new MediaStream([e.track]);
       audioEl.srcObject = stream;
@@ -403,6 +445,7 @@
     };
 
     if (info && info.role === "caller") {
+      try { setupChat(pc.createDataChannel("chat", { ordered: true })); } catch (e) { /* chat off for this call */ }
       pc.createOffer().then(function (offer) {
         return pc.setLocalDescription(offer);
       }).then(function () {
@@ -489,12 +532,16 @@
   window.randCallApi = {
     snapshot: function () {
       return state + "|" + onlineNow + "|" + (peerCountry || "") + "|" +
-        (countryOutcome === "unknown" ? "unknown" : "") + "|" + (countrySource || "") + "|" + pingNow;
+        (countryOutcome === "unknown" ? "unknown" : "") + "|" + (countrySource || "") + "|" + pingNow +
+        "|" + (chatReady() ? "1" : "0");
     },
     call: startCall,
     hangup: function () { hangUp(); },
     skip: skip,
     setMuted: setMuted,
+    sendChat: function (text) { return sendChat(text); },
+    chatDump: function () { return JSON.stringify(chatMsgs); },
+    chatReady: function () { return chatReady(); },
     permissionGranted: function () { setStatus("Microphone allowed. Press Call."); }
   };
 
@@ -555,6 +602,9 @@
     geo: function () { return { mine: myGeo, theirs: peerGeo, source: countrySource }; },
     online: function () { return onlineNow; },
     ping: function () { return pingNow; },
+    sendChat: function (text) { return sendChat(text); },
+    chatDump: function () { return JSON.stringify(chatMsgs); },
+    chatReady: function () { return chatReady(); },
     lookupCountry: lookupCountry,
     pair: function () {
       if (!pc) { return Promise.resolve(null); }
