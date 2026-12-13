@@ -2,7 +2,10 @@ package com.randomvoice.app;
 
 import android.Manifest;
 import android.app.Activity;
+import android.app.AlertDialog;
+import android.content.DialogInterface;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.net.Uri;
 import android.os.Build;
@@ -59,6 +62,21 @@ public class MainActivity extends Activity {
     private ScrollView chatScroll;
     private boolean inChatView = false;
     private boolean chatReadyNow = false;
+
+    private Button addFriendBtn;
+    private Button friendsBtn;
+    private LinearLayout friendsView;
+    private LinearLayout friendsList;
+    private LinearLayout friendDetailView;
+    private TextView detailName;
+    private TextView detailStatus;
+    private String detailFriend = "";
+    private boolean inFriendsView = false;
+    private String username = "";
+    private final java.util.LinkedHashMap<String, String> friends =
+            new java.util.LinkedHashMap<String, String>();
+    private final java.util.HashSet<String> onlineFriends = new java.util.HashSet<String>();
+    private final java.util.HashMap<String, Long> lastSeen = new java.util.HashMap<String, Long>();
     private int shownMessages = 0;
 
     private boolean muted = false;
@@ -81,10 +99,102 @@ public class MainActivity extends Activity {
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        loadIdentity();
         buildScreen();
         startWebView();
         askForMicrophone();
         ui.postDelayed(poll, 700);
+    }
+
+    /* ---------- identity and friends on this phone ---------- */
+
+    private static final String[] ADJECTIVES = {
+        "Bright", "Calm", "Clever", "Cool", "Brave", "Kind", "Swift", "Quiet",
+        "Happy", "Lucky", "Sunny", "Bold", "Gentle", "Merry", "Noble", "Proud",
+        "Rapid", "Silent", "Smart", "Warm", "Wise", "Young", "Fresh", "Golden"
+    };
+    private static final String[] NOUNS = {
+        "Otter", "Falcon", "River", "Maple", "Tiger", "Cloud", "Stone", "Sparrow",
+        "Dolphin", "Cedar", "Lion", "Moon", "Star", "Wave", "Fox", "Eagle",
+        "Panda", "Willow", "Comet", "Harbor", "Meadow", "Pine", "Raven", "Sky"
+    };
+
+    private SharedPreferences prefs() { return getSharedPreferences("randvoice", MODE_PRIVATE); }
+
+    private void loadIdentity() {
+        username = prefs().getString("username", "");
+        if (username == null || username.length() == 0) {
+            java.util.Random r = new java.util.Random();
+            username = ADJECTIVES[r.nextInt(ADJECTIVES.length)] + NOUNS[r.nextInt(NOUNS.length)];
+            prefs().edit().putString("username", username).apply();
+        }
+        lastSeen.clear();
+        try {
+            org.json.JSONObject seen = new org.json.JSONObject(prefs().getString("lastseen", "{}"));
+            java.util.Iterator<String> keys = seen.keys();
+            while (keys.hasNext()) {
+                String k = keys.next();
+                lastSeen.put(k, seen.optLong(k, 0L));
+            }
+        } catch (Exception ignored) { }
+
+        friends.clear();
+        String json = prefs().getString("friends", "[]");
+        try {
+            org.json.JSONArray arr = new org.json.JSONArray(json);
+            for (int i = 0; i < arr.length(); i++) {
+                org.json.JSONObject o = arr.optJSONObject(i);
+                if (o == null) { continue; }
+                String n = o.optString("name", "");
+                String sec = o.optString("secret", "");
+                if (n.length() > 0 && sec.length() > 0) { friends.put(n, sec); }
+            }
+        } catch (Exception e) { /* a broken file just means no friends */ }
+    }
+
+    private void saveFriends() {
+        prefs().edit().putString("friends", friendsJsonForEngine()).apply();
+        pushFriendsToEngine();
+    }
+
+    private String friendsJsonForEngine() {
+        org.json.JSONArray arr = new org.json.JSONArray();
+        for (java.util.Map.Entry<String, String> e : friends.entrySet()) {
+            org.json.JSONObject o = new org.json.JSONObject();
+            try {
+                o.put("name", e.getKey());
+                o.put("secret", e.getValue());
+            } catch (Exception ignored) { }
+            arr.put(o);
+        }
+        return arr.toString();
+    }
+
+    private void saveLastSeen() {
+        org.json.JSONObject seen = new org.json.JSONObject();
+        for (java.util.Map.Entry<String, Long> e : lastSeen.entrySet()) {
+            try { seen.put(e.getKey(), e.getValue()); } catch (Exception ignored) { }
+        }
+        prefs().edit().putString("lastseen", seen.toString()).apply();
+    }
+
+    /* Plain words for TalkBack, no raw timestamps. */
+    private String seenWords(String name) {
+        if (onlineFriends.contains(name)) { return "Online now."; }
+        Long t = lastSeen.get(name);
+        if (t == null || t == 0L) { return "Not seen in the app yet."; }
+        long mins = (System.currentTimeMillis() - t) / 60000L;
+        if (mins < 1) { return "Last seen just now."; }
+        if (mins < 60) { return "Last seen " + mins + (mins == 1 ? " minute ago." : " minutes ago."); }
+        long hours = mins / 60;
+        if (hours < 24) { return "Last seen " + hours + (hours == 1 ? " hour ago." : " hours ago."); }
+        long days = hours / 24;
+        return "Last seen " + days + (days == 1 ? " day ago." : " days ago.");
+    }
+
+    private void pushFriendsToEngine() {
+        if (web == null) { return; }
+        js("window.randCallApi && window.randCallApi.setFriends(" + quote(friendsJsonForEngine()) + ")");
     }
 
     /* ---------- screen ---------- */
@@ -100,6 +210,13 @@ public class MainActivity extends Activity {
         column.setPadding(48, 72, 48, 48);
         callView = column;
 
+        pingLine = new TextView(this);
+        pingLine.setTextSize(20);
+        pingLine.setText("");
+        pingLine.setFocusable(true);
+        pingLine.setVisibility(View.GONE);
+        column.addView(pingLine, matchWrap());
+
         onlineTitle = new TextView(this);
         onlineTitle.setTextSize(24);
         onlineTitle.setText("Counting people online");
@@ -112,13 +229,6 @@ public class MainActivity extends Activity {
         country.setPadding(0, 28, 0, 48);
         country.setFocusable(true);
         column.addView(country, matchWrap());
-
-        pingLine = new TextView(this);
-        pingLine.setTextSize(20);
-        pingLine.setText("");
-        pingLine.setFocusable(true);
-        pingLine.setVisibility(View.GONE);
-        column.addView(pingLine, matchWrap());
 
         callBtn = makeButton("Call");
         callBtn.setOnClickListener(new View.OnClickListener() {
@@ -155,10 +265,29 @@ public class MainActivity extends Activity {
         });
         column.addView(chatBtn, buttonParams());
 
+        addFriendBtn = makeButton("Add friend");
+        addFriendBtn.setVisibility(View.GONE);
+        addFriendBtn.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) {
+                if (!chatReadyNow) { toast("Wait until the call is connected"); return; }
+                js("window.randCallApi && window.randCallApi.friendRequest()");
+                toast("Friend request sent");
+            }
+        });
+        column.addView(addFriendBtn, buttonParams());
+
+        friendsBtn = makeButton("Friends");
+        friendsBtn.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) { showFriends(true); }
+        });
+        column.addView(friendsBtn, buttonParams());
+
         root.addView(column, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
         buildChatView();
+        buildFriendsView();
+        buildFriendDetailView();
         setContentView(root);
     }
 
@@ -220,6 +349,186 @@ public class MainActivity extends Activity {
         chatView = root;
         this.root.addView(chatView, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+    }
+
+    /* ---------- friends screen ---------- */
+
+    private void buildFriendsView() {
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setPadding(48, 72, 48, 48);
+        root.setBackgroundColor(0xFFFFFFFF);
+        root.setVisibility(View.GONE);
+
+        TextView title = new TextView(this);
+        title.setTextSize(24);
+        title.setText("Friends");
+        title.setFocusable(true);
+        root.addView(title, matchWrap());
+
+        TextView yourName = new TextView(this);
+        yourName.setTextSize(18);
+        yourName.setText("Your name: " + username);
+        yourName.setFocusable(true);
+        yourName.setPadding(0, 12, 0, 24);
+        root.addView(yourName, matchWrap());
+
+        ScrollView scroll = new ScrollView(this);
+        friendsList = new LinearLayout(this);
+        friendsList.setOrientation(LinearLayout.VERTICAL);
+        scroll.addView(friendsList, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        LinearLayout.LayoutParams scrollParams = matchWrap();
+        scrollParams.weight = 1;
+        root.addView(scroll, scrollParams);
+
+        Button back = makeButton("Back");
+        back.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) { showFriends(false); }
+        });
+        root.addView(back, buttonParams());
+
+        friendsView = root;
+        this.root.addView(friendsView, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+    }
+
+    private void showFriends(boolean open) {
+        if (open && !"idle".equals(callState)) { return; }
+        inFriendsView = open;
+        if (open) { renderFriends(); }
+        friendsView.setVisibility(open ? View.VISIBLE : View.GONE);
+        callView.setVisibility(open ? View.GONE : View.VISIBLE);
+    }
+
+    /* One row per friend: the name (press to remove) and a Call button. */
+    private void renderFriends() {
+        if (friendsList == null) { return; }
+        friendsList.removeAllViews();
+        if (friends.isEmpty()) {
+            TextView empty = new TextView(this);
+            empty.setText("No friends yet. Press Add friend while you are in a call.");
+            empty.setTextSize(18);
+            empty.setFocusable(true);
+            friendsList.addView(empty, matchWrap());
+            return;
+        }
+        for (final String name : friends.keySet()) {
+            boolean on = onlineFriends.contains(name);
+            LinearLayout row = new LinearLayout(this);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+
+            TextView label = new TextView(this);
+            label.setText(name + (on ? ", online" : ", offline"));
+            label.setTextSize(20);
+            label.setPadding(0, 24, 0, 24);
+            label.setFocusable(true);
+            label.setContentDescription(name + (on ? ", online. Open details." : ", offline. Open details."));
+            label.setOnClickListener(new View.OnClickListener() {
+                public void onClick(View v) { showFriendDetail(name); }
+            });
+            row.addView(label, new LinearLayout.LayoutParams(
+                    0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+            Button call = makeButton("Call");
+            call.setTextSize(18);
+            call.setContentDescription("Call " + name);
+            call.setOnClickListener(new View.OnClickListener() {
+                public void onClick(View v) {
+                    if (!onlineFriends.contains(name)) { toast(name + " is not in the app right now"); return; }
+                    showFriends(false);
+                    js("window.randCallApi && window.randCallApi.callFriend(" + quote(name) + ")");
+                }
+            });
+            row.addView(call, new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+            friendsList.addView(row, matchWrap());
+        }
+    }
+
+    /* One friend: who they are, when they were last in the app, and the way
+       out. Removal lives here, not on the list. */
+    private void buildFriendDetailView() {
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setPadding(48, 72, 48, 48);
+        root.setBackgroundColor(0xFFFFFFFF);
+        root.setVisibility(View.GONE);
+
+        TextView title = new TextView(this);
+        title.setTextSize(22);
+        title.setText("Friend");
+        title.setFocusable(true);
+        root.addView(title, matchWrap());
+
+        detailName = new TextView(this);
+        detailName.setTextSize(26);
+        detailName.setFocusable(true);
+        detailName.setPadding(0, 16, 0, 8);
+        root.addView(detailName, matchWrap());
+
+        detailStatus = new TextView(this);
+        detailStatus.setTextSize(20);
+        detailStatus.setFocusable(true);
+        detailStatus.setPadding(0, 0, 0, 32);
+        root.addView(detailStatus, matchWrap());
+
+        Button call = makeButton("Call");
+        call.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) {
+                final String name = detailFriend;
+                if (!onlineFriends.contains(name)) { toast(name + " is not in the app right now"); return; }
+                showFriendDetail(false);
+                showFriends(false);
+                js("window.randCallApi && window.randCallApi.callFriend(" + quote(name) + ")");
+            }
+        });
+        root.addView(call, buttonParams());
+
+        Button remove = makeButton("Remove from friends");
+        remove.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) {
+                final String name = detailFriend;
+                friends.remove(name);
+                lastSeen.remove(name);
+                saveLastSeen();
+                saveFriends();
+                showFriendDetail(false);
+                renderFriends();
+                toast(name + " removed");
+            }
+        });
+        root.addView(remove, buttonParams());
+
+        Button back = makeButton("Back to friends");
+        back.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) { showFriendDetail(false); }
+        });
+        root.addView(back, buttonParams());
+
+        friendDetailView = root;
+        this.root.addView(friendDetailView, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+    }
+
+    private void showFriendDetail(boolean open) {
+        friendDetailView.setVisibility(open ? View.VISIBLE : View.GONE);
+        friendsView.setVisibility(open ? View.GONE : View.VISIBLE);
+        if (open) {
+            String words = seenWords(detailFriend);
+            detailName.setText(detailFriend);
+            detailName.setContentDescription("Friend " + detailFriend);
+            detailStatus.setText(words);
+            detailStatus.setContentDescription(words);
+            detailName.requestFocus();
+        } else {
+            renderFriends();
+        }
+    }
+
+    private void showFriendDetail(String name) {
+        detailFriend = name;
+        showFriendDetail(true);
     }
 
     private void showChat(boolean open) {
@@ -351,6 +660,19 @@ public class MainActivity extends Activity {
         if (chatBtn != null) {
             chatBtn.setVisibility("connected".equals(s) ? View.VISIBLE : View.GONE);
         }
+        if (addFriendBtn != null) {
+            addFriendBtn.setVisibility("connected".equals(s) ? View.VISIBLE : View.GONE);
+        }
+        if (friendsBtn != null) {
+            friendsBtn.setVisibility("idle".equals(s) ? View.VISIBLE : View.GONE);
+        }
+        if (!"idle".equals(s)) {
+            /* a call started while the friends screen was open: show the call */
+            if (friendDetailView != null && friendDetailView.getVisibility() == View.VISIBLE) {
+                showFriendDetail(false);
+            }
+            if (inFriendsView) { showFriends(false); }
+        }
         if (!"connected".equals(s) && inChatView) {
             /* The call ended while the chat was open: go back to the call
                screen, which is now the idle screen. */
@@ -404,8 +726,8 @@ public class MainActivity extends Activity {
             if (n != online) {
                 online = n;
                 if (n == 1) { onlineTitle.setText("1 person online"); }
-                else if (n > 1) { onlineTitle.setText(n + " people online"); }
-                else if (n == 0) { onlineTitle.setText("No one online"); }
+                else if (n > 0) { onlineTitle.setText(n + " people online"); }
+                else if (n == 0) { onlineTitle.setText("0 people online"); }
                 else { onlineTitle.setText("Counting people online"); }
             }
         } catch (NumberFormatException ignored) { }
@@ -442,6 +764,11 @@ public class MainActivity extends Activity {
     @Override
     public void onBackPressed() {
         if (inChatView) { showChat(false); return; }
+        if (friendDetailView != null && friendDetailView.getVisibility() == View.VISIBLE) {
+            showFriendDetail(false);
+            return;
+        }
+        if (inFriendsView) { showFriends(false); return; }
         super.onBackPressed();
     }
 
@@ -508,7 +835,13 @@ public class MainActivity extends Activity {
                 });
             }
         });
-        web.setWebViewClient(new WebViewClient());
+        web.setWebViewClient(new WebViewClient() {
+            @Override
+            public void onPageFinished(WebView view, String url) {
+                js("window.randCallApi && window.randCallApi.setIdentity(" + quote(username) + ")");
+                pushFriendsToEngine();
+            }
+        });
 
         try {
             server = new LocalServer(getAssets(), "www");
@@ -521,6 +854,22 @@ public class MainActivity extends Activity {
 
     private void js(String code) {
         if (web != null) { web.evaluateJavascript(code, null); }
+    }
+
+    private interface Result { void got(String value); }
+
+    private void jsWithResult(String code, final Result cb) {
+        if (web == null) { return; }
+        web.evaluateJavascript(code, new android.webkit.ValueCallback<String>() {
+            public void onReceiveValue(String raw) {
+                String v = raw == null ? "" : raw.trim();
+                if (v.length() >= 2 && v.startsWith("\"") && v.endsWith("\"")) {
+                    v = v.substring(1, v.length() - 1);
+                }
+                if ("null".equals(v)) { v = ""; }
+                cb.got(v);
+            }
+        });
     }
 
     public class Bridge {
@@ -543,6 +892,65 @@ public class MainActivity extends Activity {
                     else if (n > 1) { onlineTitle.setText(n + " people online"); }
                     else if (n == 0) { onlineTitle.setText("No one online"); }
                     else { onlineTitle.setText("Counting people online"); }
+                }
+            });
+        }
+
+        @JavascriptInterface
+        public void friendRequest(final String from) {
+            runOnUiThread(new Runnable() {
+                public void run() {
+                    if (from == null || from.length() == 0) { return; }
+                    new AlertDialog.Builder(MainActivity.this)
+                        .setTitle("Friend request")
+                        .setMessage(from + " wants to add you.")
+                        .setPositiveButton("Accept", new DialogInterface.OnClickListener() {
+                            public void onClick(DialogInterface d, int which) {
+                                jsWithResult("window.randCallApi && window.randCallApi.acceptFriend()",
+                                    new Result() {
+                                        public void got(String secret) {
+                                            if (secret == null || secret.length() < 16) { return; }
+                                            friends.put(from, secret);
+                                            saveFriends();
+                                            toast("Added " + from);
+                                        }
+                                    });
+                            }
+                        })
+                        .setNegativeButton("Decline", null)
+                        .show();
+                }
+            });
+        }
+
+        @JavascriptInterface
+        public void friendAccepted(final String name, final String secret) {
+            runOnUiThread(new Runnable() {
+                public void run() {
+                    if (name == null || name.length() == 0 || secret == null || secret.length() < 16) { return; }
+                    friends.put(name, secret);
+                    saveFriends();
+                    toast("Added " + name);
+                }
+            });
+        }
+
+        @JavascriptInterface
+        public void friendsOnline(final String json) {
+            runOnUiThread(new Runnable() {
+                public void run() {
+                    onlineFriends.clear();
+                    try {
+                        org.json.JSONArray arr = new org.json.JSONArray(json == null ? "[]" : json);
+                        long now = System.currentTimeMillis();
+                        for (int i = 0; i < arr.length(); i++) {
+                            String nm = arr.optString(i);
+                            onlineFriends.add(nm);
+                            lastSeen.put(nm, now);
+                        }
+                        saveLastSeen();
+                    } catch (Exception ignored) { }
+                    if (inFriendsView) { renderFriends(); }
                 }
             });
         }
