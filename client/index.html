@@ -11,11 +11,13 @@
   <h1>Random Voice</h1>
   <p id="status" role="status" aria-live="polite" aria-atomic="true">Ready. Press Call to talk to a random person.</p>
   <p id="country" aria-live="off">Country: not connected</p>
+  <p id="online" aria-live="off">counting people online</p>
+  <p id="ping" aria-live="off" style="display:none"></p>
   <div class="row">
     <button id="call" type="button" aria-describedby="hint">Call</button>
-    <button id="hang" type="button" disabled>Hang up</button>
+    <button id="mute" type="button">Mute</button>
   </div>
-  <p id="hint" class="hint">Press Call to be matched with a random person and start a voice call. Press Hang up to end it. Escape also hangs up.</p>
+  <p id="hint" class="hint">Press Call to be matched with a random person. Mute turns your microphone off and on. Closing the window ends the call.</p>
 </main>
 <audio id="remoteAudio" autoplay playsinline></audio>
 <script src="vendor/mqtt.min.js"></script>
