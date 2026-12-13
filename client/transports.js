@@ -69,6 +69,7 @@
     var room = null;
     var helloTimer = null;
     var claimTimer = null;
+    var seen = {};
 
     function emit(ev, arg) { var h = handlers[ev]; if (h) { h(arg); } }
     function pub(topic, obj) { if (client) { client.publish(topic, JSON.stringify(obj), { qos: 0 }); } }
@@ -110,7 +111,9 @@
       try { m = JSON.parse(payload.toString()); } catch (e) { return; }
 
       if (topic === cfg.lobbyTopic) {
-        if (m.t !== "hello" || !m.id || m.id === id) { return; }
+        if (m.t !== "hello" || !m.id) { return; }
+        seen[m.id] = Date.now();
+        if (m.id === id) { return; }
         if (state !== "waiting" && state !== "claiming") { return; }
         if (!m.ts || Date.now() - m.ts > 8000) { return; }
         if (state === "waiting" && id < m.id) {
@@ -202,10 +205,102 @@
     };
   }
 
+  /* The online count runs on its own connection so it works before anybody
+   * presses Call and keeps working during a call. The matchmaking lobby cannot
+   * carry it: a client leaves the lobby the moment it is matched, so counting
+   * there dropped to nobody exactly while two people were talking. Here every
+   * client says "here" every 5 s whatever it is doing, and each counts the ids
+   * heard from in the last 15 s, itself included. */
+  function presenceClient(cfg) {
+    var handlers = {};
+    var id = "p" + Math.random().toString(36).slice(2, 10) + Date.now().toString(36).slice(-4);
+    var client = null;
+    var timer = null;
+    var countTimer = null;
+    var stopped = false;
+    var seen = {};
+
+    function emit(ev, arg) { var h = handlers[ev]; if (h) { h(arg); } }
+    function topic() { return cfg.topicPrefix + "/presence"; }
+
+    function count() {
+      var now = Date.now(), n = 0, k;
+      for (k in seen) {
+        if (seen.hasOwnProperty(k) && now - seen[k] < 15000) { n++; }
+      }
+      emit("online", n);
+    }
+
+    function here() {
+      if (!client) { return; }
+      seen[id] = Date.now();
+      try {
+        client.publish(topic(), JSON.stringify({ t: "here", id: id, ts: Date.now() }), { qos: 0 });
+      } catch (e) { /* ignore */ }
+      count();
+    }
+
+    function onMessage(t, payload) {
+      var m;
+      try { m = JSON.parse(payload.toString()); } catch (e) { return; }
+      if (!m.id) { return; }
+      seen[m.id] = Date.now();
+      count();
+    }
+
+    return {
+      on: function (ev, fn) { handlers[ev] = fn; },
+      start: function () {
+        var urls = [cfg.mqttUrl, cfg.mqttFallbackUrl].filter(Boolean);
+
+        function attempt(i) {
+          if (stopped || i >= urls.length) { return; }
+          var c;
+          try {
+            c = global.mqtt.connect(urls[i], {
+              clientId: id, clean: true, reconnectPeriod: 0, connectTimeout: 8000, protocolVersion: 4
+            });
+          } catch (e) { attempt(i + 1); return; }
+          var settled = false;
+          c.on("error", function () {
+            if (settled) { return; }
+            settled = true;
+            try { c.end(true); } catch (e) { /* ignore */ }
+            attempt(i + 1);
+          });
+          c.on("connect", function () {
+            if (settled) { return; }
+            settled = true;
+            client = c;
+            c.on("message", onMessage);
+            c.subscribe(topic(), { qos: 0 }, function () { here(); });
+            if (timer) { clearInterval(timer); }
+            timer = setInterval(here, 5000);
+            if (!countTimer) { countTimer = setInterval(count, 2000); }
+          });
+        }
+
+        attempt(0);
+      },
+      stop: function () {
+        stopped = true;
+        if (timer) { clearInterval(timer); timer = null; }
+        if (countTimer) { clearInterval(countTimer); countTimer = null; }
+        var c = client;
+        client = null;
+        if (c) { try { c.end(true); } catch (e) { /* ignore */ } }
+      }
+    };
+  }
+
   global.RandCallTransports = {
     create: function (cfg) {
       if (cfg.transport === "ws") { return wsTransport(cfg); }
       return mqttTransport(cfg);
+    },
+    createPresence: function (cfg) {
+      if (cfg.transport !== "mqtt") { return null; }
+      return presenceClient(cfg);
     }
   };
 })(window);
