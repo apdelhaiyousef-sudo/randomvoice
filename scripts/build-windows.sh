@@ -15,7 +15,7 @@ cp ../client/vendor/mqtt.min.js app/vendor/mqtt.min.js
 
 npx @electron/packager . "Random Voice" \
   --platform=win32 --arch=x64 --out dist --overwrite \
-  --app-version 1.0.0 \
+  --app-version 1.4.0 \
   --win32metadata.CompanyName="Random Voice" \
   --win32metadata.FileDescription="Random Voice" \
   --ignore="^/dist" --ignore="^/app/vendor/.*\.map$" >/dev/null
