@@ -240,7 +240,7 @@
     var first = state !== "connected";
     state = "connected";
     setUi();
-    if (first) { playConnectTone(); }
+    if (first) { playConnectTone(); raiseAudioBitrate(pc); }
     if (peerCountry) {
       setStatus("Connected. The other person is in " + peerCountry +
         (countrySource === "connection" ? " (from the connection)." : " (from their network)."));
@@ -284,6 +284,59 @@
     }
   }
 
+  /* Opus first, and only Opus: it is the codec built for speech and the one
+     every build of this app offers. Pinning it means the negotiation cannot
+     settle on an older, thinner codec. */
+  function preferOpus(conn) {
+    try {
+      if (!window.RTCRtpReceiver || !window.RTCRtpReceiver.getCapabilities) { return; }
+      var caps = window.RTCRtpReceiver.getCapabilities("audio");
+      if (!caps || !caps.codecs) { return; }
+      var opus = caps.codecs.filter(function (c) { return /opus/i.test(c.mimeType || ""); });
+      if (!opus.length) { return; }
+      conn.getTransceivers().forEach(function (tr) {
+        if (!tr.setCodecPreferences) { return; }
+        var kind = tr.receiver && tr.receiver.track && tr.receiver.track.kind;
+        if (kind === "audio" || (tr.sender && tr.sender.track && tr.sender.track.kind === "audio")) {
+          tr.setCodecPreferences(opus);
+        }
+      });
+    } catch (e) { /* older engine: leave the default order alone */ }
+  }
+
+  /* Ask the encoder for enough room for a clean voice. The default target is
+     around 32 kbit/s; speech at 64 kbit/s mono has far less to lose. */
+  function raiseAudioBitrate(conn) {
+    if (!conn) { return; }
+    conn.getSenders().forEach(function (s) {
+      if (!s.track || s.track.kind !== "audio" || !s.setParameters) { return; }
+      try {
+        var p = s.getParameters();
+        if (!p.encodings || !p.encodings.length) { p.encodings = [{}]; }
+        p.encodings[0].maxBitrate = 64000;
+        /* Keep the stream continuous: with discontinuous transmission on, the
+           encoder sends nothing between words and the start of the next word
+           can arrive clipped. */
+        p.encodings[0].dtx = false;
+        var r = s.setParameters(p);
+        if (r && r.catch) {
+          r.catch(function () {
+            /* An engine that does not know "dtx" rejects the whole change, so
+               put the bitrate back on its own. */
+            try {
+              var q = s.getParameters();
+              if (!q.encodings || !q.encodings.length) { q.encodings = [{}]; }
+              delete q.encodings[0].dtx;
+              q.encodings[0].maxBitrate = 64000;
+              var r2 = s.setParameters(q);
+              if (r2 && r2.catch) { r2.catch(function () { /* ignore */ }); }
+            } catch (e) { /* ignore */ }
+          });
+        }
+      } catch (e) { /* ignore */ }
+    });
+  }
+
   function onMatched(info) {
     if (state !== "searching") { return; }
     state = "connecting";
@@ -294,6 +347,8 @@
 
     pc = new RTCPeerConnection({ iceServers: cfg.iceServers, iceTransportPolicy: cfg.iceTransportPolicy || "all" });
     localStream.getTracks().forEach(function (t) { pc.addTrack(t, localStream); });
+    preferOpus(pc);
+    raiseAudioBitrate(pc);
     pc.onicecandidate = function (e) { if (e.candidate) { transport.send({ t: "ice", candidate: e.candidate }); } };
     pc.ontrack = function (e) {
       var stream = (e.streams && e.streams[0]) ? e.streams[0] : new MediaStream([e.track]);
@@ -339,8 +394,23 @@
     ensureAudio(); /* the Call press is the gesture that unlocks the tone */
     if (!myGeo) { selfGeo().then(function (c) { myGeo = c || ""; }); }
     setStatus("Getting the microphone.");
+    /* Echo cancellation and noise suppression are both OFF, on the owner's
+       instruction, because between them they were taking the top off the voice
+       and making it sound muffled and underwater. Noise suppression was the
+       bigger offender; echo cancellation also colours the signal.
+       What that costs: with echo cancellation off, a phone on speaker feeds the
+       other person's voice back into the microphone, so both of you hear it
+       come back, and at high volume it can build into a howl. It is fine on
+       headphones or a handset held to the ear. Gain control stays on so a quiet
+       speaker is still audible. */
     navigator.mediaDevices.getUserMedia({
-      audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true }
+      audio: {
+        echoCancellation: false,
+        noiseSuppression: false,
+        autoGainControl: true,
+        channelCount: 1,
+        sampleRate: 48000
+      }
     }).then(function (stream) {
       localStream = stream;
       transport = window.RandCallTransports.create(cfg);
@@ -420,6 +490,30 @@
     countryLine: function () { return countryEl.textContent; },
     peerIpFromSdp: peerAddressFromSdp,
     tone: function () { return { played: tonesPlayed, context: audioCtx ? audioCtx.state : "none" }; },
+    audio: function () {
+      var out = { settings: null, codec: null, targetBitrate: null, sendCodec: null };
+      try {
+        if (localStream) {
+          var t = localStream.getAudioTracks()[0];
+          if (t && t.getSettings) { out.settings = t.getSettings(); }
+        }
+      } catch (e) { /* ignore */ }
+      if (!pc) { return Promise.resolve(out); }
+      return pc.getStats().then(function (st) {
+        var codecs = {};
+        st.forEach(function (r) { if (r.type === "codec") { codecs[r.id] = r; } });
+        st.forEach(function (r) {
+          if (r.type === "outbound-rtp" && r.kind === "audio") {
+            if (r.targetBitrate != null) { out.targetBitrate = r.targetBitrate; }
+            if (r.codecId && codecs[r.codecId]) { out.sendCodec = codecs[r.codecId].mimeType + " " + (codecs[r.codecId].clockRate || "") + "/" + (codecs[r.codecId].channels || ""); }
+          }
+          if (r.type === "inbound-rtp" && r.kind === "audio" && r.codecId && codecs[r.codecId] && !out.codec) {
+            out.codec = codecs[r.codecId].mimeType;
+          }
+        });
+        return out;
+      }).catch(function () { return out; });
+    },
     geo: function () { return { mine: myGeo, theirs: peerGeo, source: countrySource }; },
     online: function () { return onlineNow; },
     lookupCountry: lookupCountry,
