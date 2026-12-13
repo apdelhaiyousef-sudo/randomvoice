@@ -67,6 +67,10 @@
   var friendRoom = null;      /* { name } while a friend call is being set up */
   var inviteTimer = null;
   var activeSend = null;      /* where signalling goes for the current call */
+  var peerName = "";        /* the other person's name, learned inside the call */
+  var sentWho = false;
+  var pendingOut = {};      /* name -> true, request sent and not answered */
+  var pendingIn = {};       /* name -> true, request received and not answered */
   var chat = null;          /* data channel inside the call: text chat */
   var chatMsgs = [];        /* { from: "you" | "them" | "sys", text } */
   var pingNow = -1;
@@ -271,6 +275,10 @@
     stopPing();
     chat = null;
     chatMsgs = [];
+    peerName = "";
+    sentWho = false;
+    pendingOut = {};
+    pendingIn = {};
     activeSend = null;
     friendRoom = null;
     if (inviteTimer) { clearInterval(inviteTimer); inviteTimer = null; }
@@ -354,17 +362,41 @@
     chat = ch;
     ch.onopen = function () {
       chatMsgs.push({ from: "sys", text: "Chat is open." });
+      /* names are exchanged inside the call, so the phone can tell whether
+         this person is already a friend before sending a request */
+      sentWho = true;
+      try { ch.send(JSON.stringify({ t: "who", name: myName })); } catch (e) { /* ignore */ }
     };
     ch.onmessage = function (e) {
       var m;
       try { m = JSON.parse(e.data); } catch (err) { return; }
       if (!m) { return; }
+      if (m.t === "who") {
+        peerName = String(m.name || "");
+        if (!sentWho && chatReady()) {
+          sentWho = true;
+          try { chat.send(JSON.stringify({ t: "who", name: myName })); } catch (e) { /* ignore */ }
+        }
+        return;
+      }
       if (m.t === "friend-req") {
-        if (nat() && nat().friendRequest) { nat().friendRequest(String(m.name || "")); }
+        var from = String(m.name || "");
+        if (!from) { return; }
+        if (findFriend(from) || pendingIn[from]) { return; }
+        pendingIn[from] = true;
+        if (nat() && nat().friendRequest) { nat().friendRequest(from); }
+        return;
+      }
+      if (m.t === "friend-declined") {
+        var who = String(m.name || "");
+        if (who) { pendingOut[who] = false; }
+        if (nat() && nat().friendDeclined) { nat().friendDeclined(who); }
         return;
       }
       if (m.t === "friend-accept") {
-        if (nat() && nat().friendAccepted) { nat().friendAccepted(String(m.name || ""), String(m.secret || "")); }
+        var acc = String(m.name || "");
+        if (acc) { pendingOut[acc] = false; }
+        if (nat() && nat().friendAccepted) { nat().friendAccepted(acc, String(m.secret || "")); }
         return;
       }
       if (m.t !== "msg") { return; }
@@ -822,7 +854,15 @@
     skip: skip,
     setMuted: setMuted,
     sendChat: function (text) { return sendChat(text); },
-    chatDump: function () { return JSON.stringify(chatMsgs); },
+    chatDump: function () {
+      return JSON.stringify(chatMsgs.map(function (m) {
+        return {
+          from: m.from,
+          text: m.text,
+          name: m.from === "you" ? "You" : (m.from === "sys" ? "" : (peerName || "Them"))
+        };
+      }));
+    },
     chatReady: function () { return chatReady(); },
     setIdentity: function (name) { myName = String(name || ""); },
     setFriends: function (json) {
@@ -831,8 +871,24 @@
       setFriendsList(list);
     },
     friendRequest: function () {
-      if (!chatReady() || !myName) { return false; }
-      try { chat.send(JSON.stringify({ t: "friend-req", name: myName })); return true; } catch (e) { return false; }
+      if (!chatReady() || !myName || !peerName) { return "notready"; }
+      if (findFriend(peerName)) { return "already"; }
+      if (pendingOut[peerName] || pendingIn[peerName]) { return "pending"; }
+      try {
+        chat.send(JSON.stringify({ t: "friend-req", name: myName }));
+        pendingOut[peerName] = true;
+        return "sent";
+      } catch (e) { return "failed"; }
+    },
+    resolveFriendRequest: function (name, accepted) {
+      var who = String(name || "");
+      if (!who) { return false; }
+      delete pendingIn[who];
+      if (!accepted) {
+        if (chatReady()) { try { chat.send(JSON.stringify({ t: "friend-declined", name: myName })); } catch (e) { /* ignore */ } }
+        return false;
+      }
+      return true;
     },
     acceptFriend: function () {
       if (!chatReady() || !myName) { return ""; }
